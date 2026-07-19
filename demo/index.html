@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<title>團購自動化｜開源安裝後長這樣</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Microsoft JhengHei",-apple-system,sans-serif;background:#f0ebe4;color:#222;padding:24px;line-height:1.7}
+h1{font-size:1.5rem;color:#2a4d34;margin-bottom:4px}
+.sub{color:#666;font-size:.9rem;margin-bottom:24px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;max-width:1000px}
+.card{background:#fff;border-radius:14px;padding:20px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+.card h2{font-size:1.05rem;color:#2a4d34;margin-bottom:10px}
+.card p{font-size:.88rem;color:#555;margin-bottom:14px}
+a.btn{display:inline-block;background:#3d6b4a;color:#fff;text-decoration:none;padding:10px 18px;border-radius:9px;font-size:.95rem;font-weight:600}
+a.btn.alt{background:#4285f4}
+.menu{background:#fff;border:1px solid #dadce0;border-radius:8px;box-shadow:0 2px 6px rgba(0,0,0,.15);width:240px;font-size:.9rem;overflow:hidden;margin-top:8px}
+.menu .head{background:#f8f9fa;padding:8px 14px;font-weight:700;border-bottom:1px solid #eee}
+.menu div.item{padding:8px 14px;cursor:default}
+.menu div.item:hover{background:#f1f3f4}
+.menu hr{border:none;border-top:1px solid #eee;margin:4px 0}
+.note{max-width:1000px;margin-top:20px;background:#fff8e1;color:#9a6700;border-radius:10px;padding:12px 16px;font-size:.85rem}
+</style>
+</head>
+<body>
+<h1>🛒 團購自動化——別人裝好之後長這樣</h1>
+<div class="sub">以下全部是「開源版＋示範假資料」的實際畫面，點按鈕實際操作看看</div>
+
+<div class="grid">
+  <div class="card">
+    <h2>📱 客人看到的：訂購網頁</h2>
+    <p>團購主部署完 Web App 後，把網址發到群組，客人打開就是這頁。分類、品項、價格全部來自團購主自己的試算表。</p>
+    <a class="btn alt" href="order-page.html" target="_blank">打開訂購網頁示範 →</a>
+  </div>
+
+  <div class="card">
+    <h2>🛒 團購主看到的：試算表選單</h2>
+    <p>打開試算表，上方會多出這個選單（示意圖）：</p>
+    <div class="menu">
+      <div class="head">🛒 團購管理</div>
+      <div class="item">📋 更新表單品項</div>
+      <hr>
+      <div class="item">💬 產生LINE訊息</div>
+      <div class="item">🏷️ 匯出標籤</div>
+      <hr>
+      <div class="item">🔢 重新計算此行</div>
+      <div class="item">📊 從訂單統計更新報表</div>
+      <hr>
+      <div class="item">🗑️ 清空本月資料</div>
+      <div class="item">⚙️ 初始化系統</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>💬 面板一：產生 LINE 訊息</h2>
+    <p>選客人 → 一鍵產生訂購明細訊息（自動複製）／訂單明細圖片（可下載 JPG）。匯款資訊顯示的是安裝者自己填的設定。</p>
+    <a class="btn" href="message-panel.html" target="_blank">打開訊息面板示範 →</a>
+  </div>
+
+  <div class="card">
+    <h2>🏷️ 面板二：匯出標籤</h2>
+    <p>顯示這團的標籤統計（夾鏈袋幾張、瓶罐幾張、組合提醒），一鍵下載標籤機用的 CSV。</p>
+    <a class="btn" href="label-export.html" target="_blank">打開標籤面板示範 →</a>
+  </div>
+</div>
+
+<div class="note">
+⚠️ 這些示範用的都是虛構品項與假客戶。實際安裝後，資料全部來自安裝者自己的試算表；
+訊息面板裡的匯款資訊，會是安裝者在 Code.gs 開頭填的 PAYMENT_BANK／PAYMENT_ACCOUNT。
+</div>
+</body>
+</html>
