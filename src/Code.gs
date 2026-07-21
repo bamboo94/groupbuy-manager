@@ -241,7 +241,9 @@ function updateReportFromOrders() {
   SpreadsheetApp.getUi().alert('報表更新完成！\n已查收訂單：' + rows.length + ' 筆\n有銷售品項：' + itemStats.length + ' 個');
 }
 
-function getOrdersForPanel() {
+// 安全：函式名結尾加底線（_）＝ Apps Script 不允許 google.script.run 呼叫，
+// 網頁訪客無法撈取全團訂單（姓名/電話/地址）。僅供試算表選單的訊息面板使用。
+function getOrdersForPanel_() {
   try {
     const ss    = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = getMonthlySheet();
@@ -265,7 +267,7 @@ function getOrdersForPanel() {
 }
 
 function showMessagePanel() {
-  var orders = getOrdersForPanel();
+  var orders = getOrdersForPanel_();
   var options = orders.map(function(o) {
     return '<option value="' + o.index + '">' + o.name + '（' + (o.phone||'無電話') + '）$' + o.total + '</option>';
   }).join('');
@@ -300,7 +302,7 @@ function getOpenItems() {
       items.push({
         category: String(row[COL_CAT]).trim(),
         name:     String(row[COL_NAME]).trim(),
-        cost:     Number(row[COL_COST])  || 0,
+        // 安全：cost 絕不回傳給前端——訪客不該看得到成本價
         price:    Number(row[COL_PRICE]) || 0,
         unit:     String(row[COL_UNIT]).trim(),
         desc:     String(row[COL_DESC]).trim(),
@@ -311,25 +313,8 @@ function getOpenItems() {
   return items;
 }
 
-function getCustomerInfo(name) {
-  if (!name) return null;
-  const ss    = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(SHEET_CUSTOMERS);
-  if (!sheet) return null;
-  const data = sheet.getDataRange().getValues();
-  const q    = name.trim();
-  for (let i = 1; i < data.length; i++) {
-    const row = data[i];
-    if (String(row[0]).trim() === q || String(row[3]).trim() === q) {
-      return {
-        name:    String(row[0]).trim(),
-        phone:   String(row[1]).trim(),
-        address: String(row[2]).trim()
-      };
-    }
-  }
-  return null;
-}
+// 安全：舊版的 getCustomerInfo(name) 已移除——它允許任何網頁訪客用暱稱查出
+// 客戶電話與地址。訂單的客資補齊只在 submitOrder 後端內部進行，不對外提供查詢。
 
 function submitOrder(payload) {
   // 防止多人同時下單時插欄/寫入互相打架
