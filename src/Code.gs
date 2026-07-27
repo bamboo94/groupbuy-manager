@@ -1,5 +1,13 @@
 // ==========================================
-// 團購管理系統
+// 團購管理系統（安全修補版 2026-07）
+//
+// 安全設計：
+//  1. 網頁端（google.script.run）只允許呼叫 4 個函式：
+//     doGet / getGroupBuyName / getOpenItems / submitOrder
+//  2. 其餘所有函式一律「名稱結尾加底線」或「第一行檢查 UI 環境」，
+//     網頁端呼叫會在動到任何資料之前就被擋下。
+//  3. getOpenItems 不回傳成本；沒有任何「用名字查客資」的對外函式。
+//  4. submitOrder 只接受「品項管理」中當月開團的品項，價格一律後端重算。
 // ==========================================
 
 const SHEET_ITEMS     = '品項管理';
@@ -17,18 +25,46 @@ const COL_DESC   = 5;
 const COL_NOTE   = 6;
 const COL_ACTIVE = 7;
 
-// ===== 匯款資訊（請改成你自己的！開源範本不含真實帳號）=====
+// ===== 匯款資訊（請改成你自己的！只出現在試算表選單的訊息面板，網頁端拿不到）=====
 const PAYMENT_BANK    = '你的銀行與代碼（例：某某銀行822）';
 const PAYMENT_ACCOUNT = '你的匯款帳號';
 
-// 開團名稱的唯一來源：品項管理 H1。getMonthlySheet / clearMonthlyData / getGroupBuyName 全部走這裡。
+// 下單防濫用上限
+const MAX_ITEMS_PER_ORDER = 60;
+const MAX_QTY_PER_ITEM    = 999;
+
+// ===== 安全工具 =====
+
+// 只有在試算表選單／指令碼編輯器中執行時才有 UI。
+// 網頁訪客呼叫任何帶這行的函式，會在這裡就中止——破壞性動作（清空資料、
+// 重建表單、覆寫報表）與敏感資料（匯款帳號、客戶清單）全部碰不到。
+function assertUiContext_() {
+  var ui = null;
+  try {
+    ui = SpreadsheetApp.getUi();
+  } catch (e) {
+    throw new Error('此功能僅限試算表選單使用');
+  }
+  if (!ui) throw new Error('此功能僅限試算表選單使用');
+  return ui;
+}
+
+// 清掉控制字元、去頭尾空白、限制長度
+function sanitizeText_(value, maxLength) {
+  return String(value == null ? '' : value)
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+// 開團名稱的唯一來源：品項管理 H1
 function getOrderSheetName_() {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_ITEMS);
   return sheet ? String(sheet.getRange('H1').getValue()).trim() : '';
 }
 
-// 取得（必要時建立）本期訂單分頁。注意：這裡不呼叫 getUi()，因為 web app 下單情境沒有 UI。
-function getMonthlySheet() {
+// 取得（必要時建立）本期訂單分頁。底線結尾＝網頁端不可呼叫。
+function getMonthlySheet_() {
   const ss   = SpreadsheetApp.getActiveSpreadsheet();
   const name = getOrderSheetName_();
   if (!name) {
@@ -42,6 +78,8 @@ function getMonthlySheet() {
   }
   return sheet;
 }
+
+// ===== 選單 =====
 
 function onOpen() {
   SpreadsheetApp.getUi()
@@ -60,6 +98,7 @@ function onOpen() {
 }
 
 function initializeSheets() {
+  const ui = assertUiContext_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const itemsSheet = ss.getSheetByName(SHEET_ITEMS) || ss.insertSheet(SHEET_ITEMS);
   if (!itemsSheet.getRange('A1').getValue()) {
@@ -71,13 +110,13 @@ function initializeSheets() {
     custSheet.getRange('A1:D1').setValues([['姓名','電話','收件地址','備註']])
       .setFontWeight('bold').setBackground('#0f9d58').setFontColor('white');
   }
-  SpreadsheetApp.getUi().alert('初始化完成！');
+  ui.alert('初始化完成！');
 }
 
 function clearMonthlyData() {
-  const ui = SpreadsheetApp.getUi();
+  const ui = assertUiContext_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const name = getOrderSheetName_();   // 與下單寫入用同一個來源，保證清到正確分頁
+  const name = getOrderSheetName_();
   if (!name) { ui.alert('「品項管理」H1 還沒填開團名稱，無法判斷要清哪個分頁。'); return; }
   const result = ui.alert('確認清空', '這將清空「' + name + '」分頁的所有訂單資料。\n品項管理和客戶資料不受影響。\n\n確定要清空嗎？', ui.ButtonSet.YES_NO);
   if (result !== ui.Button.YES) return;
@@ -95,20 +134,21 @@ function clearMonthlyData() {
 }
 
 function syncFormItems() {
+  const ui = assertUiContext_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const itemsSheet = ss.getSheetByName(SHEET_ITEMS);
-  if (!itemsSheet) { SpreadsheetApp.getUi().alert('找不到「品項管理」Sheet！'); return; }
+  if (!itemsSheet) { ui.alert('找不到「品項管理」Sheet！'); return; }
   const itemsData = itemsSheet.getDataRange().getValues();
-  if (itemsData.length < 2) { SpreadsheetApp.getUi().alert('品項管理 Sheet 沒有資料！'); return; }
+  if (itemsData.length < 2) { ui.alert('品項管理 Sheet 沒有資料！'); return; }
   const formUrl = ss.getFormUrl();
-  if (!formUrl) { SpreadsheetApp.getUi().alert('請先建立 Google Form 並連結到此 Sheet！'); return; }
+  if (!formUrl) { ui.alert('請先建立 Google Form 並連結到此 Sheet！'); return; }
   const form = FormApp.openByUrl(formUrl);
   const activeItems = itemsData.slice(1).filter(r => {
     if (!r[COL_NAME] || String(r[COL_NAME]).trim() === '') return false;
     if (String(r[COL_ACTIVE]).trim() !== '是') return false;
     return CATEGORY_ORDER.includes(String(r[COL_CAT]).trim());
   });
-  if (activeItems.length === 0) { SpreadsheetApp.getUi().alert('沒有找到「當月開團」為「是」的品項！'); return; }
+  if (activeItems.length === 0) { ui.alert('沒有找到「當月開團」為「是」的品項！'); return; }
   const grouped = {};
   CATEGORY_ORDER.forEach(cat => grouped[cat] = []);
   activeItems.forEach(row => grouped[String(row[COL_CAT]).trim()].push(row));
@@ -147,22 +187,23 @@ function syncFormItems() {
     choices.push(nav.createChoice('提交表單', FormApp.PageNavigationType.SUBMIT));
     nav.setChoices(choices);
   });
-  SpreadsheetApp.getUi().alert('同步完成！當月品項：' + activeItems.length + ' 個 🎉');
+  ui.alert('同步完成！當月品項：' + activeItems.length + ' 個 🎉');
 }
 
 function recalculateRow() {
+  const ui = assertUiContext_();
   const ss          = SpreadsheetApp.getActiveSpreadsheet();
-  const ordersSheet = getMonthlySheet();
+  const ordersSheet = getMonthlySheet_();
   const itemsSheet  = ss.getSheetByName(SHEET_ITEMS);
-  if (!itemsSheet) { SpreadsheetApp.getUi().alert('找不到品項管理 Sheet！'); return; }
+  if (!itemsSheet) { ui.alert('找不到品項管理 Sheet！'); return; }
   const activeRow = ordersSheet.getActiveCell().getRow();
-  if (activeRow <= 1) { SpreadsheetApp.getUi().alert('請先點選要重新計算的客人那一行！'); return; }
+  if (activeRow <= 1) { ui.alert('請先點選要重新計算的客人那一行！'); return; }
   const headers   = ordersSheet.getRange(1, 1, 1, ordersSheet.getLastColumn()).getValues()[0];
   const row       = ordersSheet.getRange(activeRow, 1, 1, ordersSheet.getLastColumn()).getValues()[0];
   const totalCol  = headers.indexOf('總金額(元)');
   const costCol   = headers.indexOf('總成本(元)');
   const profitCol = headers.indexOf('利潤(元)');
-  if (totalCol < 0) { SpreadsheetApp.getUi().alert('找不到總金額欄位！'); return; }
+  if (totalCol < 0) { ui.alert('找不到總金額欄位！'); return; }
   const priceMap = {}, costMap = {};
   itemsSheet.getDataRange().getValues().slice(1).forEach(r => {
     if (r[COL_NAME]) {
@@ -179,23 +220,24 @@ function recalculateRow() {
   ordersSheet.getRange(activeRow, totalCol  + 1).setValue(rev);
   ordersSheet.getRange(activeRow, costCol   + 1).setValue(cost);
   ordersSheet.getRange(activeRow, profitCol + 1).setValue(rev - cost);
-  SpreadsheetApp.getUi().alert('計算完成！\n總金額：$' + rev + '\n總成本：$' + cost + '\n利潤：$' + (rev - cost));
+  ui.alert('計算完成！\n總金額：$' + rev + '\n總成本：$' + cost + '\n利潤：$' + (rev - cost));
 }
 
 function updateReportFromOrders() {
+  const ui = assertUiContext_();
   const ss          = SpreadsheetApp.getActiveSpreadsheet();
-  const ordersSheet = getMonthlySheet();
+  const ordersSheet = getMonthlySheet_();
   const itemsSheet  = ss.getSheetByName(SHEET_ITEMS);
-  if (!itemsSheet) { SpreadsheetApp.getUi().alert('找不到品項管理 Sheet！'); return; }
+  if (!itemsSheet) { ui.alert('找不到品項管理 Sheet！'); return; }
   const oData = ordersSheet.getDataRange().getValues();
   const iData = itemsSheet.getDataRange().getValues();
-  if (oData.length < 2) { SpreadsheetApp.getUi().alert('本團訂單沒有資料！'); return; }
+  if (oData.length < 2) { ui.alert('本團訂單沒有資料！'); return; }
   const headers   = oData[0];
   const totalCol  = headers.indexOf('總金額(元)');
   const statusCol = headers.indexOf('訂單狀態');
-  if (totalCol < 0) { SpreadsheetApp.getUi().alert('找不到總金額欄位！'); return; }
+  if (totalCol < 0) { ui.alert('找不到總金額欄位！'); return; }
   const rows = oData.slice(1).filter(row => String(row[statusCol]).trim() === '已查收');
-  if (rows.length === 0) { SpreadsheetApp.getUi().alert('沒有「已查收」的訂單！\n請先把已收款的訂單狀態改為「已查收」。'); return; }
+  if (rows.length === 0) { ui.alert('沒有「已查收」的訂單！\n請先把已收款的訂單狀態改為「已查收」。'); return; }
   const priceMap = {}, costMap = {};
   iData.slice(1).forEach(r => {
     if (r[COL_NAME]) {
@@ -238,15 +280,15 @@ function updateReportFromOrders() {
     if (i < 3) rankSheet.getRange(i+2,1,1,5).setFontWeight('bold');
   });
   rankSheet.autoResizeColumns(1,5);
-  SpreadsheetApp.getUi().alert('報表更新完成！\n已查收訂單：' + rows.length + ' 筆\n有銷售品項：' + itemStats.length + ' 個');
+  ui.alert('報表更新完成！\n已查收訂單：' + rows.length + ' 筆\n有銷售品項：' + itemStats.length + ' 個');
 }
 
-// 安全：函式名結尾加底線（_）＝ Apps Script 不允許 google.script.run 呼叫，
-// 網頁訪客無法撈取全團訂單（姓名/電話/地址）。僅供試算表選單的訊息面板使用。
+// 底線結尾＝網頁端不可呼叫。這是全團客人姓名／電話／地址／訂購內容的來源，
+// 絕對不能對外開放。
 function getOrdersForPanel_() {
   try {
     const ss    = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = getMonthlySheet();
+    const sheet = getMonthlySheet_();
     const data  = sheet.getDataRange().getValues();
     if (data.length < 2) return [];
     const headers  = data[0];
@@ -267,16 +309,17 @@ function getOrdersForPanel_() {
 }
 
 function showMessagePanel() {
+  var ui = assertUiContext_();
   var orders = getOrdersForPanel_();
   var options = orders.map(function(o) {
     return '<option value="' + o.index + '">' + o.name + '（' + (o.phone||'無電話') + '）$' + o.total + '</option>';
   }).join('');
   var ordersJson = JSON.stringify(orders);
   var html = '<!DOCTYPE html><html><head><meta charset="utf-8"><script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"><\/script><style>body{font-family:"Microsoft JhengHei",Arial,sans-serif;font-size:20px;padding:16px;color:#222}h3{font-size:16px;margin-bottom:10px}select,input{width:100%;padding:7px;border:1px solid #ddd;border-radius:5px;font-size:14px;margin-bottom:8px}.row{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}.btn{flex:1;padding:8px;border-radius:5px;border:none;cursor:pointer;font-size:13px;min-width:80px}.btn-blue{background:#4285f4;color:#fff}.btn-green{background:#34a853;color:#fff}.btn-red{background:#ea4335;color:#fff}.hint{font-size:11px;color:#999;margin-top:4px}.ok{color:#34a853;font-size:12px;margin:4px 0;display:none;font-weight:bold}textarea{width:100%;height:140px;border:1px solid #ddd;border-radius:5px;padding:8px;font-size:12px;line-height:1.7;margin-top:6px}#receipt{display:none;background:#fff;border:1px solid #ddd;border-radius:8px;padding:20px;margin-top:10px;font-size:20px}.receipt-title{background:#000;color:#fff;font-size:18px;font-weight:bold;padding:8px 14px;letter-spacing:3px;display:inline-block;margin-bottom:14px}.info-row{font-size:20px;margin-bottom:5px}.info-date{text-align:right;font-size:20px;margin-bottom:8px}table{width:100%;border-collapse:collapse;margin:10px 0;font-size:18px}th{border-top:2px solid #000;border-bottom:2px solid #000;padding:6px 4px;text-align:left}th:last-child,td:last-child{text-align:right}th:nth-child(3),td:nth-child(3){text-align:center}th:nth-child(4),td:nth-child(4){text-align:right}td{padding:6px 4px;border-bottom:1px solid #eee}.sub-area{margin-top:8px;width:100%;font-size:18px}.sub-row{display:flex;justify-content:flex-end;padding:3px 0}.sub-row span:first-child{width:80px;text-align:left}.sub-row span:last-child{width:100px;text-align:right}.sub-row.total{border-top:2px solid #000;border-bottom:2px solid #000;font-weight:bold;padding:5px 0;font-size:20px}.pay-area{margin-top:14px;font-size:18px;line-height:2;border-top:1px solid #eee;padding-top:12px}.bold{font-weight:bold}.red{color:#cc0000}.fee-row{display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:13px}.fee-row input{width:70px;padding:4px;font-size:13px;margin:0}<\/style><\/head><body><h3>選擇客人<\/h3><select id="sel"><option value="">-- 請選擇客人 --<\/option>' + options + '<\/select><div class="fee-row"><span>運費：$<\/span><input type="number" id="fee" value="100" min="0"><span style="color:#999">（免運填0）<\/span><\/div><div class="row"><button class="btn btn-blue" id="btnMsg">💬 LINE訊息<\/button><button class="btn btn-green" id="btnReceipt">🧾 訂單明細<\/button><button class="btn btn-red" id="btnImg">📷 下載圖片<\/button><\/div><div class="ok" id="ok">已複製！可直接貼到 LINE<\/div><textarea id="msg" placeholder="選客人後按LINE訊息"><\/textarea><div class="hint">複製後直接貼到 LINE 對話框<\/div><div id="receipt"><div class="receipt-title">訂 單 明 細<\/div><div class="info-date" id="r-date"><\/div><div class="info-row" id="r-name"><\/div><div class="info-row" id="r-phone"><\/div><div class="info-row" id="r-addr"><\/div><table><thead><tr><th>No.<\/th><th>品項<\/th><th>數量<\/th><th>單價<\/th><th>金額<\/th><\/tr><\/thead><tbody id="r-items"><\/tbody><\/table><div class="sub-area"><div class="sub-row"><span>小計<\/span><span id="r-sub"><\/span><\/div><div class="sub-row"><span>運費<\/span><span id="r-fee"><\/span><\/div><div class="sub-row total"><span>總計<\/span><span id="r-total"><\/span><\/div><\/div><div class="pay-area">匯款資訊：<br>沒有問題的話，麻煩轉到<br><span class="bold">' + PAYMENT_BANK + '<\/span><br><span class="bold">' + PAYMENT_ACCOUNT + '<\/span><br>轉後請告知<span class="red bold">小幫手<\/span>後五碼，謝謝~<br><br><span class="red bold">【請勿在備註欄寫任何字~】<\/span><\/div><\/div><script>var data=' + ordersJson + ';function getO(){var i=document.getElementById("sel").value;if(!i){alert("請先選擇客人");return null;}return data.find(function(r){return String(r.index)===String(i);});}function getFee(){return parseInt(document.getElementById("fee").value)||0;}function today(){var t=new Date();return t.getFullYear()+"/"+(t.getMonth()+1)+"/"+t.getDate();}document.addEventListener("DOMContentLoaded",function(){document.getElementById("btnMsg").addEventListener("click",function(){var o=getO();if(!o)return;var fee=getFee();var lines="";o.details.forEach(function(x){if(x.qty>0)lines+="  "+x.name+" x"+x.qty+" = $"+(x.qty*x.price)+"\\n";});var feeStr=fee>0?"\\n運費：$"+fee:"\\n運費：免運";var total=o.total+fee;document.getElementById("msg").value="親愛的 "+o.name+" 您好！\\n\\n感謝您的訂購\\n以下是您的訂購明細：\\n\\n"+lines+feeStr+"\\n應付金額：$"+total+"\\n\\n匯款資訊:\\n沒有問題的話,麻煩轉到\\n' + PAYMENT_BANK + '\\n' + PAYMENT_ACCOUNT + '\\n轉後請告知小幫手後五碼,謝謝~\\n--------------------------------------\\n收件資訊：\\n姓名："+o.name+"\\n電話："+o.phone+"\\n地址："+o.address+"\\n\\n以上收件資訊是否正確？如需修改請告知，謝謝！\\n（"+today()+"）";document.getElementById("msg").select();document.execCommand("copy");var ok=document.getElementById("ok");ok.style.display="block";setTimeout(function(){ok.style.display="none";},3000);document.getElementById("receipt").style.display="none";});document.getElementById("btnReceipt").addEventListener("click",function(){var o=getO();if(!o)return;var fee=getFee();document.getElementById("r-date").textContent="訂單日期　"+today();document.getElementById("r-name").textContent="姓名  "+o.name;document.getElementById("r-phone").textContent="電話  "+o.phone;document.getElementById("r-addr").textContent="地址  "+o.address;var tbody=document.getElementById("r-items");tbody.innerHTML="";var sub=0;var n=1;o.details.forEach(function(x){if(x.qty>0){var amt=x.qty*x.price;sub+=amt;tbody.innerHTML+="<tr><td>"+n+"<\/td><td>"+x.name+"<\/td><td>"+x.qty+"<\/td><td>"+x.price+"<\/td><td>"+amt+"<\/td><\/tr>";n++;}});document.getElementById("r-sub").textContent=sub;document.getElementById("r-fee").textContent=fee>0?fee:"免運";document.getElementById("r-total").textContent=sub+fee;document.getElementById("receipt").style.display="block";document.getElementById("msg").value="";});document.getElementById("btnImg").addEventListener("click",function(){var receipt=document.getElementById("receipt");if(receipt.style.display==="none"||receipt.style.display===""){alert("請先點「訂單明細」產生訂單");return;}var name=document.getElementById("r-name").textContent.replace("姓名  ","");html2canvas(receipt,{scale:3,backgroundColor:"#ffffff",useCORS:true}).then(function(canvas){var link=document.createElement("a");link.download="訂單_"+name+".jpg";link.href=canvas.toDataURL("image/jpeg",0.95);link.click();});});});<\/script><\/body><\/html>';
-  SpreadsheetApp.getUi().showModalDialog(HtmlService.createHtmlOutput(html).setWidth(1000).setHeight(950), '訂單管理');
+  ui.showModalDialog(HtmlService.createHtmlOutput(html).setWidth(1000).setHeight(950), '訂單管理');
 }
 
-// ===== 訂購 Web App =====
+// ===== 訂購 Web App（以下 4 個是唯一對外開放的函式）=====
 
 function doGet() {
   return HtmlService.createHtmlOutputFromFile('index')
@@ -289,6 +332,7 @@ function getGroupBuyName() {
   return getOrderSheetName_() || '本月開團品項';
 }
 
+// 安全：只回傳客人下單需要的欄位。cost（成本）永遠不離開試算表。
 function getOpenItems() {
   const ss    = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName(SHEET_ITEMS);
@@ -302,7 +346,6 @@ function getOpenItems() {
       items.push({
         category: String(row[COL_CAT]).trim(),
         name:     String(row[COL_NAME]).trim(),
-        // 安全：cost 絕不回傳給前端——訪客不該看得到成本價
         price:    Number(row[COL_PRICE]) || 0,
         unit:     String(row[COL_UNIT]).trim(),
         desc:     String(row[COL_DESC]).trim(),
@@ -313,8 +356,8 @@ function getOpenItems() {
   return items;
 }
 
-// 安全：舊版的 getCustomerInfo(name) 已移除——它允許任何網頁訪客用暱稱查出
-// 客戶電話與地址。訂單的客資補齊只在 submitOrder 後端內部進行，不對外提供查詢。
+// 安全：舊版的 getCustomerInfo(name) 已完全移除——它允許任何網頁訪客
+// 用暱稱查出客戶的電話與地址。客資補齊只在 submitOrder 內部進行。
 
 function submitOrder(payload) {
   // 防止多人同時下單時插欄/寫入互相打架
@@ -326,33 +369,65 @@ function submitOrder(payload) {
   }
 
   try {
-    // 基本防呆
-    if (!payload || !payload.name || !String(payload.name).trim()) {
+    if (!payload || typeof payload !== 'object') {
+      return { success: false, error: '資料格式錯誤' };
+    }
+    const customerName = sanitizeText_(payload.name, 40);
+    if (!customerName) {
       return { success: false, error: '請填寫姓名' };
     }
-    const customerName = String(payload.name).trim();
-    const orderItems = (payload.items || []).filter(it => it && it.name && (parseInt(it.qty) || 0) > 0);
+    const rawItems = Array.isArray(payload.items) ? payload.items : [];
+    if (rawItems.length === 0) {
+      return { success: false, error: '請至少選購一項商品' };
+    }
+    if (rawItems.length > MAX_ITEMS_PER_ORDER) {
+      return { success: false, error: '品項數量過多，請分次下單' };
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // 安全：只信任「品項管理」中當月開團的品項。
+    // 未開團或不存在的品名一律拒收——避免有人送假品名進來，
+    // 在訂單表插出一堆垃圾欄位。價格與成本也一律以這裡為準。
+    const catalog = {};
+    const itemsSheet = ss.getSheetByName(SHEET_ITEMS);
+    if (itemsSheet) {
+      itemsSheet.getDataRange().getValues().slice(1).forEach(r => {
+        if (!r[COL_NAME]) return;
+        if (String(r[COL_ACTIVE]).trim() !== '是') return;
+        catalog[String(r[COL_NAME]).trim()] = {
+          price: Number(r[COL_PRICE]) || 0,
+          cost:  Number(r[COL_COST])  || 0
+        };
+      });
+    }
+
+    const qtyByName = {};
+    for (const it of rawItems) {
+      if (!it) continue;
+      const asked = sanitizeText_(it.name, 120);
+      const qty   = Math.floor(Number(it.qty));
+      if (!asked || !(qty > 0)) continue;
+      if (qty > MAX_QTY_PER_ITEM) {
+        return { success: false, error: '數量超出可訂購範圍：' + asked };
+      }
+      let name = null;
+      if (catalog[asked]) name = asked;
+      else if (catalog['【' + asked + '】']) name = '【' + asked + '】';
+      if (!name) {
+        return { success: false, error: '品項未開團或不存在：' + asked };
+      }
+      qtyByName[name] = (qtyByName[name] || 0) + qty;
+    }
+    const orderItems = Object.keys(qtyByName).map(name => ({ name, qty: qtyByName[name] }));
     if (orderItems.length === 0) {
       return { success: false, error: '請至少選購一項商品' };
     }
 
-    const ss    = SpreadsheetApp.getActiveSpreadsheet();
-    const sheet = getMonthlySheet();
+    const sheet = getMonthlySheet_();
 
-    // 後端自己從「品項管理」查價，不信任前端送來的金額（避免被竄改）
-    const priceMap = {}, costMap = {};
-    const itemsSheet = ss.getSheetByName(SHEET_ITEMS);
-    if (itemsSheet) {
-      itemsSheet.getDataRange().getValues().slice(1).forEach(r => {
-        if (r[COL_NAME]) {
-          const key = String(r[COL_NAME]).trim();
-          priceMap[key] = Number(r[COL_PRICE]) || 0;
-          costMap[key]  = Number(r[COL_COST])  || 0;
-        }
-      });
-    }
-
-    // 自動從客戶資料補上電話和地址（用姓名或備註暱稱比對）
+    // 自動從客戶資料補上電話和地址（用姓名或備註暱稱比對）——
+    // 這是後端內部行為，不對外提供任何查詢介面。
     let phone = '', address = '';
     const custSheet = ss.getSheetByName(SHEET_CUSTOMERS);
     if (custSheet) {
@@ -383,10 +458,9 @@ function submitOrder(payload) {
     let totalAmount = 0, totalCost = 0;
 
     for (const item of orderItems) {
-      const itemName = String(item.name).trim();
-      const qty = parseInt(item.qty) || 0;
-      if (qty <= 0) continue;
-      let colIdx = headers.findIndex(h => h === itemName || h === '【' + itemName + '】');
+      const itemName = item.name;   // 已對照品項管理，是正規品名
+      const qty = item.qty;
+      let colIdx = headers.findIndex(h => h === itemName);
       if (colIdx === -1) {
         sheet.insertColumnBefore(summaryStart + 1);
         sheet.getRange(1, summaryStart + 1).setValue(itemName).setFontWeight('bold').setBackground('#b7d7a8');
@@ -396,8 +470,8 @@ function submitOrder(payload) {
         newRow.splice(colIdx, 0, '');
       }
       newRow[colIdx] = qty;
-      totalAmount += (priceMap[itemName] || 0) * qty;   // 以後端價格為準
-      totalCost   += (costMap[itemName]  || 0) * qty;
+      totalAmount += catalog[itemName].price * qty;   // 以後端價格為準
+      totalCost   += catalog[itemName].cost  * qty;
     }
 
     for (let i = 0; i < newRow.length; i++) {

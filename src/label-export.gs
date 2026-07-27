@@ -15,7 +15,7 @@ const LABEL_MANUAL_UNITS   = ['份', '組'];
 const LABEL_PER_UNIT_UNITS = ['罐', '瓶', '條', '支', '盒'];
 
 function exportLabels() {
-  const ui = SpreadsheetApp.getUi();
+  const ui = assertUiContext_();
   let all, recv;
   try {
     all  = buildLabelData_(false);
@@ -34,7 +34,7 @@ function exportLabels() {
 
 function buildLabelData_(onlyReceived) {
   const ss    = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = getMonthlySheet();
+  const sheet = getMonthlySheet_();
   const data  = sheet.getDataRange().getValues();
   const result = { labels: [], stats: [], manual: [], used: 0, capsuleCount: 0, bottleCount: 0 };
   if (data.length < 2) return result;
