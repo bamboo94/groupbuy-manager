@@ -3,14 +3,16 @@
 <head><script>
 window.google = { script: {} };
 (function(){
+  // 這份假資料刻意與後端 getOpenItems() 的白名單同形：只有售價，沒有成本。
+  // 成本欄位永遠不離開試算表，詳見 src/Code.gs 的 getOpenItems()。
   const ITEMS = [
-    {category:'當月特惠', name:'【酵素粉隨身包】', cost:8, price:18, unit:'包', desc:'餐前一包，直接倒入口中', note:'開封後請盡快食用'},
-    {category:'熱門膠囊', name:'【綜合維他命膠囊】', cost:5, price:12, unit:'顆', desc:'每日一顆，餐後食用', note:''},
-    {category:'熱門膠囊', name:'【魚油膠囊】', cost:7, price:15, unit:'顆', desc:'早晚各一顆', note:'孕婦食用前請先諮詢醫師'},
-    {category:'眼睛專區', name:'【葉黃素膠囊】', cost:6, price:14, unit:'顆', desc:'每日一顆，配水吞服', note:''},
-    {category:'零零嘴嘴', name:'【草本潤喉糖】', cost:3, price:8, unit:'顆', desc:'喉嚨不適時含一顆', note:''},
-    {category:'外用專區', name:'【護手霜 30mL】', cost:60, price:120, unit:'罐', desc:'乾癢時塗抹於手部', note:'外用請勿食用'},
-    {category:'外用專區', name:'【草本舒緩軟膏 40mL】', cost:90, price:180, unit:'罐', desc:'局部薄擦', note:'傷口處請勿使用'}
+    {category:'當月特惠', name:'【酵素粉隨身包】', price:18, unit:'包', desc:'餐前一包，直接倒入口中', note:'開封後請盡快食用'},
+    {category:'熱門膠囊', name:'【綜合維他命膠囊】', price:12, unit:'顆', desc:'每日一顆，餐後食用', note:''},
+    {category:'熱門膠囊', name:'【魚油膠囊】', price:15, unit:'顆', desc:'早晚各一顆', note:'孕婦食用前請先諮詢醫師'},
+    {category:'眼睛專區', name:'【葉黃素膠囊】', price:14, unit:'顆', desc:'每日一顆，配水吞服', note:''},
+    {category:'零零嘴嘴', name:'【草本潤喉糖】', price:8, unit:'顆', desc:'喉嚨不適時含一顆', note:''},
+    {category:'外用專區', name:'【護手霜 30mL】', price:120, unit:'罐', desc:'乾癢時塗抹於手部', note:'外用請勿食用'},
+    {category:'外用專區', name:'【草本舒緩軟膏 40mL】', price:180, unit:'罐', desc:'局部薄擦', note:'傷口處請勿使用'}
   ];
   function runner(){
     const h = { success:null, failure:null };

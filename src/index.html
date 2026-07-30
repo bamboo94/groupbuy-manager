@@ -326,8 +326,9 @@ function reviewBg(e){ if(e.target===document.getElementById('review')) closeRevi
 
 function confirmSubmit(){
   const name=document.getElementById('nm').value.trim();
-  const items=[];
-  all.forEach(it=>{ const q=qtyMap[it.name]||0; if(q>0) items.push({name:it.name, unit:it.unit, qty:q}); });
+  // 以購物車 qtyMap 為唯一來源：品項管理若有同名兩列，用 all 迴圈會把同一項送兩次
+  // （後端是相加，數量與金額會直接翻倍）。這樣「確認頁看到什麼＝送出什麼」。
+  const items=Object.keys(qtyMap).filter(n=>qtyMap[n]>0).map(n=>({name:n, qty:qtyMap[n]}));
   if(!items.length){alert('請至少選購一項商品');return;}
   const btn=document.getElementById('rvSubmit');
   btn.disabled=true;btn.textContent='送出中…';

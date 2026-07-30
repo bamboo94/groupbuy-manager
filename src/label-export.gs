@@ -14,6 +14,17 @@
 const LABEL_MANUAL_UNITS   = ['份', '組'];
 const LABEL_PER_UNIT_UNITS = ['罐', '瓶', '條', '支', '盒'];
 
+// 單位欄常會寫成「1瓶」「盒(30包)」「瓶裝」這類寫法。
+// 用「包含其中一個單位字」判斷，而不是完全相等——否則會被誤判成夾鏈袋標籤，瓶罐標籤就印不夠。
+function matchUnit_(unit, list) {
+  const u = String(unit || '').trim();
+  if (!u) return false;
+  for (let i = 0; i < list.length; i++) {
+    if (u.indexOf(list[i]) >= 0) return true;
+  }
+  return false;
+}
+
 function exportLabels() {
   const ui = assertUiContext_();
   let all, recv;
@@ -45,7 +56,8 @@ function buildLabelData_(onlyReceived) {
   if (totalCol < 0) throw new Error('訂單分頁找不到「總金額(元)」欄位');
 
   // 品項資料：說明/注意事項裡的換行改成空格，避免標籤軟體吃壞
-  const info = {};
+  // 用 Object.create(null)：普通 {} 遇到品名叫 constructor／toString 會拿到原型屬性
+  const info = Object.create(null);
   const iSheet = ss.getSheetByName(SHEET_ITEMS);
   if (iSheet) {
     iSheet.getDataRange().getValues().slice(1).forEach(function(r) {
@@ -67,16 +79,18 @@ function buildLabelData_(onlyReceived) {
   }
   result.used = rows.length;
 
-  const capsule = [], bottle = [], manualMap = {}, statMap = {};
+  const capsule = [], bottle = [], manualMap = Object.create(null), statMap = Object.create(null);
   rows.forEach(function(row) {
     for (let j = 4; j < totalCol; j++) {
       const qty = parseInt(row[j]) || 0;
       if (qty <= 0) continue;
       const name = headers[j];
-      const meta = info[name] || info['【' + name + '】'] || { unit: '', desc: '', note: '' };
-      if (LABEL_MANUAL_UNITS.indexOf(meta.unit) >= 0) {
+      const meta = (Object.prototype.hasOwnProperty.call(info, name) && info[name])
+        || (Object.prototype.hasOwnProperty.call(info, '【' + name + '】') && info['【' + name + '】'])
+        || { unit: '', desc: '', note: '' };
+      if (matchUnit_(meta.unit, LABEL_MANUAL_UNITS)) {
         manualMap[name] = (manualMap[name] || 0) + qty;
-      } else if (LABEL_PER_UNIT_UNITS.indexOf(meta.unit) >= 0) {
+      } else if (matchUnit_(meta.unit, LABEL_PER_UNIT_UNITS)) {
         for (let k = 0; k < qty; k++) bottle.push([name, '', meta.desc, meta.note]);
         bumpStat_(statMap, name, qty, qty);
       } else {
