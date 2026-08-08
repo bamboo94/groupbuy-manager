@@ -119,7 +119,7 @@ function onOpen() {
     .addItem('🏷️ 匯出標籤', 'exportLabels')
     .addSeparator()
     .addItem('🔢 重新計算此行', 'recalculateRow')
-    .addItem('📊 從訂單統計更新報表', 'updateReportFromOrders')
+    .addItem('📊 更新報表（各期總覽＋本期明細）', 'updateReportFromOrders')
     .addSeparator()
     .addItem('🗑️ 清空本月資料', 'clearMonthlyData')
     .addItem('⚙️ 初始化系統', 'initializeSheets')
@@ -155,11 +155,9 @@ function clearMonthlyData() {
     sheet.getRange(1,1,1,8).setValues([['時間','姓名','電話','收件地址','總金額(元)','總成本(元)','利潤(元)','訂單狀態']])
       .setFontWeight('bold').setBackground('#34a853').setFontColor('white');
   }
-  ['整體報表','銷售排行'].forEach(n => {
-    const s = ss.getSheetByName(n);
-    if (s) s.clearContents();
-  });
-  ui.alert('清空完成！可以開始新的一個月了 🎉');
+  // 報表不用手動清——直接依現有各期分頁重建（這一期被清空後就會顯示 0 筆）
+  rebuildReports_();
+  ui.alert('清空完成！「' + name + '」的訂單已清除，報表已重新整理 🎉');
 }
 
 function syncFormItems() {
@@ -250,70 +248,201 @@ function recalculateRow() {
   ordersSheet.getRange(activeRow, totalCol  + 1).setValue(rev);
   ordersSheet.getRange(activeRow, costCol   + 1).setValue(cost);
   ordersSheet.getRange(activeRow, profitCol + 1).setValue(rev - cost);
+  rebuildReports_();   // 金額變了，報表跟著更新（程式寫入不會觸發 onEdit）
   ui.alert('計算完成！\n總金額：$' + rev + '\n總成本：$' + cost + '\n利潤：$' + (rev - cost));
+}
+
+// ===== 報表：各期營收總覽（每期都留著）＋ 本期品項明細 =====
+
+// 判斷是不是「某一期的訂單分頁」：第一列是「時間／姓名」開頭且含總金額欄。
+// 用結構判斷而不是看名字，所以分頁叫「8月開團7/29-8/5」或「2026年6月訂單」都認得。
+function isPeriodSheet_(sheet) {
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 5) return false;
+  const header = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
+  return header[0] === '時間' && header[1] === '姓名' && header.indexOf('總金額(元)') > 0;
+}
+
+// 只讀摘要欄，不整張讀——舊分頁可能有上千欄，整張讀會非常慢甚至失敗
+function periodSummary_(sheet) {
+  const out = { name: sheet.getName(), orders: 0, revenue: 0, cost: 0 };
+  const lastRow = sheet.getLastRow(), lastCol = sheet.getLastColumn();
+  if (lastRow < 2) return out;
+  const header  = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
+  const iTotal  = header.indexOf('總金額(元)');
+  const iCost   = header.indexOf('總成本(元)');
+  const iStatus = header.indexOf('訂單狀態');
+  if (iTotal < 0) return out;
+  const n = lastRow - 1;
+  const totals = sheet.getRange(2, iTotal + 1, n, 1).getValues();
+  const costs  = iCost   >= 0 ? sheet.getRange(2, iCost + 1, n, 1).getValues()   : null;
+  const stat   = iStatus >= 0 ? sheet.getRange(2, iStatus + 1, n, 1).getValues() : null;
+  for (let i = 0; i < n; i++) {
+    if (stat && String(stat[i][0]).trim() !== '已查收') continue;   // 只算已查收
+    if (!stat && !totals[i][0]) continue;
+    out.orders++;
+    out.revenue += Number(totals[i][0]) || 0;
+    out.cost    += costs ? (Number(costs[i][0]) || 0) : 0;
+  }
+  return out;
+}
+
+// 本期的品項明細（只讀當期分頁，資料量小）
+function periodItemStats_(sheet, priceMap, costMap) {
+  const data = sheet.getDataRange().getValues();
+  if (data.length < 2) return [];
+  const headers   = data[0].map(h => String(h).trim());
+  const totalCol  = headers.indexOf('總金額(元)');
+  const statusCol = headers.indexOf('訂單狀態');
+  if (totalCol < 0 || statusCol < 0) return [];
+  const rows = data.slice(1).filter(r => String(r[statusCol]).trim() === '已查收');
+  return headers.slice(4, totalCol).map((name, k) => {
+    const colIdx = k + 4;               // 用位置，不用 indexOf——同名欄會全部指到第一欄
+    let qty = 0;
+    rows.forEach(r => { qty += parseInt(r[colIdx]) || 0; });
+    const key = String(name).trim();
+    const p = hasOwn_(priceMap, key) ? priceMap[key] : 0;
+    const c = hasOwn_(costMap,  key) ? costMap[key]  : 0;
+    return [key, qty, c, p, qty * c, qty * p, qty * (p - c)];
+  }).filter(r => r[1] > 0);
+}
+
+// 重建報表（無 UI，可被選單、onEdit 或其他函式呼叫）
+// 回傳 { periods, itemStats, currentName, error }
+function rebuildReports_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { error: '報表正在更新中，請稍候再試' };
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const itemsSheet = ss.getSheetByName(SHEET_ITEMS);
+    if (!itemsSheet) return { error: '找不到「品項管理」分頁' };
+
+    // 一次掃出所有期別分頁（依分頁排列順序）
+    const periodSheets = ss.getSheets().filter(function (s) {
+      const n = s.getName();
+      if (n === SHEET_ITEMS || n === SHEET_CUSTOMERS || n === SHEET_REPORT || n === '銷售排行') return false;
+      try { return isPeriodSheet_(s); } catch (e) { return false; }
+    });
+    if (periodSheets.length === 0) return { error: '找不到任何訂單分頁' };
+    const periods = periodSheets.map(periodSummary_);
+
+    // 本期＝品項管理 H1 指定的分頁；沒指定就用最後一個期別分頁
+    const currentName = getOrderSheetName_();
+    let currentSheet = currentName ? ss.getSheetByName(currentName) : null;
+    if (!currentSheet || !isPeriodSheet_(currentSheet)) {
+      currentSheet = periodSheets[periodSheets.length - 1];
+    }
+
+    const priceMap = Object.create(null), costMap = Object.create(null);
+    itemsSheet.getDataRange().getValues().slice(1).forEach(function (r) {
+      if (r[COL_NAME]) {
+        const key = String(r[COL_NAME]).trim();
+        priceMap[key] = Number(r[COL_PRICE]) || 0;
+        costMap[key]  = Number(r[COL_COST])  || 0;
+      }
+    });
+    const itemStats = periodItemStats_(currentSheet, priceMap, costMap);
+
+    // ---- 寫入整體報表：上半部各期總覽、下半部本期明細 ----
+    const report = ss.getSheetByName(SHEET_REPORT) || ss.insertSheet(SHEET_REPORT);
+    report.clearContents();
+    const stamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy/MM/dd HH:mm');
+    const rows = [];
+    rows.push(['📅 各期營收總覽（只計「已查收」訂單）', '', '', '', '', '自動更新於 ' + stamp, '']);
+    rows.push(['團期', '訂單數', '營業額(元)', '總成本(元)', '利潤(元)', '毛利率', '']);
+    let tOrders = 0, tRev = 0, tCost = 0;
+    periods.forEach(function (p) {
+      tOrders += p.orders; tRev += p.revenue; tCost += p.cost;
+      const profit = p.revenue - p.cost;
+      rows.push([
+        p.name + (p.name === currentSheet.getName() ? '　← 本期' : ''),
+        p.orders, p.revenue, p.cost, profit,
+        p.revenue > 0 ? Math.round(profit / p.revenue * 1000) / 10 + '%' : '—', ''
+      ]);
+    });
+    const totalProfit = tRev - tCost;
+    rows.push(['總計（全部期別）', tOrders, tRev, tCost, totalProfit,
+      tRev > 0 ? Math.round(totalProfit / tRev * 1000) / 10 + '%' : '—', '']);
+    const overviewRows = rows.length;
+
+    rows.push(['', '', '', '', '', '', '']);
+    rows.push(['📦 本期品項明細（' + currentSheet.getName() + '）', '', '', '', '', '', '']);
+    const detailTitleRow = rows.length;
+    rows.push(['品項名稱', '總銷售量', '成本/件', '售價/件', '總成本', '總營業額', '利潤']);
+    itemStats.forEach(function (r) { rows.push(r); });
+    const dRev  = itemStats.reduce(function (s, r) { return s + r[5]; }, 0);
+    const dCost = itemStats.reduce(function (s, r) { return s + r[4]; }, 0);
+    rows.push(['合計', '', '', '', dCost, dRev, dRev - dCost]);
+
+    report.getRange(1, 1, rows.length, 7).setValues(rows);
+    report.getRange(1, 1, 1, 7).setFontWeight('bold').setBackground('#3d6b4a').setFontColor('white');
+    report.getRange(2, 1, 1, 7).setFontWeight('bold').setBackground('#e8f0ea');
+    report.getRange(overviewRows, 1, 1, 7).setFontWeight('bold').setBackground('#fbbc04');
+    report.getRange(detailTitleRow, 1, 1, 7).setFontWeight('bold').setBackground('#3d6b4a').setFontColor('white');
+    report.getRange(detailTitleRow + 1, 1, 1, 7).setFontWeight('bold').setBackground('#e8f0ea');
+    report.getRange(rows.length, 1, 1, 7).setFontWeight('bold').setBackground('#fbbc04');
+    report.autoResizeColumns(1, 7);
+
+    // ---- 銷售排行（本期 TOP5）----
+    const rank = ss.getSheetByName('銷售排行') || ss.insertSheet('銷售排行');
+    rank.clearContents();
+    rank.getRange(1, 1, 1, 5).setValues([['排名', '品項名稱', '銷售數量', '營業額(元)', '佔總銷售%']])
+      .setFontWeight('bold').setBackground('#673ab7').setFontColor('white');
+    const qtyAll = itemStats.reduce(function (s, r) { return s + r[1]; }, 0);
+    const top5 = itemStats.slice().sort(function (a, b) { return b[1] - a[1]; }).slice(0, 5);
+    const rankRows = top5.map(function (r, i) {
+      return [['🥇', '🥈', '🥉', '4️⃣', '5️⃣'][i], r[0], r[1], r[5],
+        qtyAll > 0 ? Math.round(r[1] / qtyAll * 100) + '%' : '0%'];
+    });
+    if (rankRows.length > 0) {
+      rank.getRange(2, 1, rankRows.length, 5).setValues(rankRows);
+      ['#FFD700', '#C0C0C0', '#CD7F32', '#E8EAF6', '#E8EAF6'].forEach(function (c, i) {
+        if (i >= rankRows.length) return;
+        const r = rank.getRange(i + 2, 1, 1, 5).setBackground(c);
+        if (i < 3) r.setFontWeight('bold');
+      });
+    }
+    rank.autoResizeColumns(1, 5);
+
+    return { periods: periods, itemStats: itemStats, currentName: currentSheet.getName() };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function updateReportFromOrders() {
   const ui = assertUiContext_();
-  const ss          = SpreadsheetApp.getActiveSpreadsheet();
-  const ordersSheet = getMonthlySheet_();
-  const itemsSheet  = ss.getSheetByName(SHEET_ITEMS);
-  if (!itemsSheet) { ui.alert('找不到品項管理 Sheet！'); return; }
-  const oData = ordersSheet.getDataRange().getValues();
-  const iData = itemsSheet.getDataRange().getValues();
-  if (oData.length < 2) { ui.alert('本團訂單沒有資料！'); return; }
-  const headers   = oData[0].map(h => String(h).trim());
-  const totalCol  = headers.indexOf('總金額(元)');
-  const statusCol = headers.indexOf('訂單狀態');
-  if (totalCol < 0)  { ui.alert('訂單分頁找不到「總金額(元)」欄位。\n請確認第一列標題沒有被改名或多打空白。'); return; }
-  if (statusCol < 0) { ui.alert('訂單分頁找不到「訂單狀態」欄位。\n請確認該欄標題正是「訂單狀態」（沒有被改名或刪除）。'); return; }
-  const rows = oData.slice(1).filter(row => String(row[statusCol]).trim() === '已查收');
-  if (rows.length === 0) { ui.alert('沒有「已查收」的訂單！\n請先把已收款的訂單狀態改為「已查收」。'); return; }
-  const priceMap = Object.create(null), costMap = Object.create(null);
-  iData.slice(1).forEach(r => {
-    if (r[COL_NAME]) {
-      const key = String(r[COL_NAME]).trim();
-      priceMap[key] = Number(r[COL_PRICE]) || 0;
-      costMap[key]  = Number(r[COL_COST])  || 0;
+  const r = rebuildReports_();
+  if (r.error) { ui.alert(r.error); return; }
+  const lines = r.periods.map(function (p) {
+    return '　' + p.name + '：' + p.orders + ' 筆 / $' + p.revenue;
+  }).join('\n');
+  ui.alert('報表更新完成！\n\n本期：' + r.currentName + '（' + r.itemStats.length + ' 個品項有銷售）\n\n各期營收：\n' + lines);
+}
+
+// 自動更新：你手動把「訂單狀態」改成已查收（或改動任何一期訂單）時，
+// 報表會立刻自己重算——不用再記得按選單。
+// 註：客人下單寫入的是「待確認」，不影響報表（報表只算已查收），所以不會被客人觸發。
+function onEdit(e) {
+  try {
+    if (!e || !e.range) return;
+    if (e.range.getRow() < 2) return;                 // 標題列不理
+    const sheet = e.range.getSheet();
+    if (!isPeriodSheet_(sheet)) return;                // 只有訂單分頁才觸發
+    const lastCol = sheet.getLastColumn();
+    const header  = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
+    const iStatus = header.indexOf('訂單狀態');
+    const col = e.range.getColumn();
+    // 改狀態一定重算；改其他欄位時，只有該筆已是「已查收」才需要重算
+    if (col !== iStatus + 1) {
+      if (iStatus < 0) return;
+      const rowStatus = String(sheet.getRange(e.range.getRow(), iStatus + 1).getValue()).trim();
+      if (rowStatus !== '已查收') return;
     }
-  });
-  const itemNames = headers.slice(4, totalCol);
-  const itemStats = itemNames.map((name, k) => {
-    const colIdx = k + 4;                 // 用位置，不要用 indexOf——同名欄會全部指到第一欄
-    let totalQty = 0;
-    rows.forEach(row => { totalQty += parseInt(row[colIdx]) || 0; });
-    const key = String(name).trim();
-    const p = priceMap[key] || 0, c = costMap[key] || 0;
-    return [key, totalQty, c, p, totalQty*c, totalQty*p, totalQty*(p-c)];
-  }).filter(r => r[1] > 0);
-
-  const reportSheet = ss.getSheetByName(SHEET_REPORT) || ss.insertSheet(SHEET_REPORT);
-  reportSheet.clearContents();
-  reportSheet.getRange(1,1,1,7).setValues([['品項名稱','總銷售量','成本/件','售價/件','總成本','總營業額','利潤']])
-    .setFontWeight('bold').setBackground('#ea4335').setFontColor('white');
-  if (itemStats.length > 0) reportSheet.getRange(2,1,itemStats.length,7).setValues(itemStats);
-  const totalRev  = itemStats.reduce((s,r) => s+r[5], 0);
-  const totalCost = itemStats.reduce((s,r) => s+r[4], 0);
-  reportSheet.getRange(itemStats.length+2,1,1,7)
-    .setValues([['合計','','','',totalCost,totalRev,totalRev-totalCost]])
-    .setFontWeight('bold').setBackground('#fbbc04');
-  reportSheet.autoResizeColumns(1,7);
-
-  const rankSheet = ss.getSheetByName('銷售排行') || ss.insertSheet('銷售排行');
-  rankSheet.clearContents();
-  rankSheet.getRange(1,1,1,5).setValues([['排名','品項名稱','銷售數量','營業額(元)','佔總銷售%']])
-    .setFontWeight('bold').setBackground('#673ab7').setFontColor('white');
-  const totalQtyAll = itemStats.reduce((s,r) => s+r[1], 0);
-  const top5 = itemStats.slice().sort((a,b) => b[1]-a[1]).slice(0,5);
-  const rankRows = top5.map((r,i) => [['🥇','🥈','🥉','4️⃣','5️⃣'][i], r[0], r[1], r[5], totalQtyAll > 0 ? Math.round(r[1]/totalQtyAll*100)+'%' : '0%']);
-  if (rankRows.length > 0) rankSheet.getRange(2,1,rankRows.length,5).setValues(rankRows);
-  ['#FFD700','#C0C0C0','#CD7F32','#E8EAF6','#E8EAF6'].forEach((c,i) => {
-    if (i >= rankRows.length) return;
-    rankSheet.getRange(i+2,1,1,5).setBackground(c);
-    if (i < 3) rankSheet.getRange(i+2,1,1,5).setFontWeight('bold');
-  });
-  rankSheet.autoResizeColumns(1,5);
-  ui.alert('報表更新完成！\n已查收訂單：' + rows.length + ' 筆\n有銷售品項：' + itemStats.length + ' 個');
+    rebuildReports_();
+  } catch (err) {
+    // onEdit 不能打擾使用者；失敗就靜默，手動按選單仍可更新
+  }
 }
 
 // 底線結尾＝網頁端不可呼叫。這是全團客人姓名／電話／地址／訂購內容的來源，
